@@ -19,6 +19,7 @@ import {
   ToolcraftText as Text,
 } from "@openreel/ui";
 import { useEngineStore } from "../../../stores/engine-store";
+import { toast } from "../../../stores/notification-store";
 import { useProjectStore } from "../../../stores/project-store";
 import { useTimelineStore } from "../../../stores/timeline-store";
 import { useUIStore } from "../../../stores/ui-store";
@@ -75,6 +76,7 @@ export function MultiClipInspector({ clipIds }: MultiClipInspectorProps): JSX.El
   );
   const copyClips = useProjectStore((state) => state.copyClips);
   const pasteClips = useProjectStore((state) => state.pasteClips);
+  const moveClips = useProjectStore((state) => state.moveClips);
   const clipboardSize = useProjectStore((state) => state.clipboard.length);
   const clipboardTrackId = useProjectStore(
     (state) => state.clipboard[0]?.clip.trackId ?? "",
@@ -168,6 +170,18 @@ export function MultiClipInspector({ clipIds }: MultiClipInspectorProps): JSX.El
   const timelineEntryCount = selectedEntries.filter(
     (entry) => entry.kind === "timeline",
   ).length;
+  const selectedTimelineClips = useMemo(() => {
+    const selectedIds = new Set(clipIds);
+    return project.timeline.tracks.flatMap((track, trackIndex) =>
+      track.clips
+        .filter((clip) => selectedIds.has(clip.id))
+        .map((clip) => ({ clip, track, trackIndex })),
+    );
+  }, [clipIds, project.timeline.tracks]);
+  const canSequenceSelection =
+    selectedTimelineClips.length >= 2 &&
+    selectedTimelineClips.length === selectedEntries.length &&
+    selectedTimelineClips.every(({ track }) => track.type === "video");
   const selectedTextClipIds = selectedEntries
     .filter((entry) => entry.kind === "text")
     .map((entry) => entry.id);
@@ -345,6 +359,66 @@ export function MultiClipInspector({ clipIds }: MultiClipInspectorProps): JSX.El
       }
       clearSelection();
     });
+
+  const sequenceSelection = async () => {
+    if (!canSequenceSelection) return;
+
+    // Preserve the visible reading order: tracks top-to-bottom, clips left-to-right.
+    const ordered = [...selectedTimelineClips].sort(
+      (left, right) =>
+        left.trackIndex - right.trackIndex ||
+        left.clip.startTime - right.clip.startTime,
+    );
+    const targetTrack = ordered[0].track;
+    if (targetTrack.locked || ordered.some(({ track }) => track.locked)) {
+      toast.warning(
+        "Clips not sequenced",
+        "Unlock the selected video tracks and try again.",
+      );
+      return;
+    }
+
+    const startTime = Math.min(
+      ...ordered.map(({ clip }) => clip.startTime),
+    );
+    let nextStartTime = startTime;
+    const moves = ordered.map(({ clip }) => {
+      const move = {
+        clipId: clip.id,
+        startTime: nextStartTime,
+        trackId: targetTrack.id,
+      };
+      nextStartTime += clip.duration;
+      return move;
+    });
+    const selectedIds = new Set(ordered.map(({ clip }) => clip.id));
+    const hasConflict = targetTrack.clips.some(
+      (clip) =>
+        !selectedIds.has(clip.id) &&
+        clip.startTime < nextStartTime &&
+        clip.startTime + clip.duration > startTime,
+    );
+    if (hasConflict) {
+      toast.warning(
+        "Clips not sequenced",
+        `The destination range on ${targetTrack.name} contains an unselected clip.`,
+      );
+      return;
+    }
+
+    setIsBusy(true);
+    try {
+      const result = await moveClips(moves);
+      if (!result.success) {
+        toast.error(
+          "Could not sequence clips",
+          result.error?.message ?? "The timeline could not be updated.",
+        );
+      }
+    } finally {
+      setIsBusy(false);
+    }
+  };
 
   const sourceEffects = visualEntries[0]
     ? getVideoEffects(visualEntries[0].id)
@@ -613,6 +687,14 @@ export function MultiClipInspector({ clipIds }: MultiClipInspectorProps): JSX.El
             variant="outline"
             disabled={isBusy || selectedEntries.length === 0}
             onClick={() => void duplicateSelection()}
+          />
+          <Button
+            label="Sequence selected clips"
+            icon={<ArrowRight size={14} aria-hidden />}
+            variant="outline"
+            disabled={isBusy || !canSequenceSelection}
+            onClick={() => void sequenceSelection()}
+            className="col-span-2"
           />
           <Button
             label="Delete selected clips"

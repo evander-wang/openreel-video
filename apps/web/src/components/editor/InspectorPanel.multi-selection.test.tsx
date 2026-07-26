@@ -10,6 +10,7 @@ import {
 import type { Clip, Project, TextClip } from "@openreel/core";
 import { createEmptyProject } from "../../stores/project/project-helpers";
 import { useEngineStore } from "../../stores/engine-store";
+import { useNotificationStore } from "../../stores/notification-store";
 import { useProjectStore } from "../../stores/project-store";
 import { useUIStore } from "../../stores/ui-store";
 import { InspectorPanel } from "./InspectorPanel";
@@ -75,6 +76,18 @@ function storedClips(): readonly Clip[] {
   return useProjectStore.getState().project.timeline.tracks[0]?.clips ?? [];
 }
 
+function selectTimelineClips(
+  entries: readonly { id: string; trackId: string }[],
+): void {
+  useUIStore.getState().selectMultiple(
+    entries.map(({ id, trackId }) => ({
+      type: "clip" as const,
+      id,
+      trackId,
+    })),
+  );
+}
+
 function textClip(id: string, x: number): TextClip {
   return {
     id,
@@ -114,6 +127,7 @@ describe("InspectorPanel multi-clip workflow", () => {
   afterEach(() => {
     cleanup();
     useEngineStore.getState().getTitleEngine()?.clear();
+    useNotificationStore.getState().clearAll();
     useUIStore.getState().clearSelection();
     useProjectStore.setState({
       hasOpenProject: false,
@@ -376,6 +390,182 @@ describe("InspectorPanel multi-clip workflow", () => {
     await waitFor(() => {
       expect(storedClips()).toHaveLength(0);
       expect(useUIStore.getState().getSelectedClipIds()).toEqual([]);
+    });
+  });
+
+  it("sequences selected timeline clips onto the topmost selected track", async () => {
+    const upperTrackId = "upper-track";
+    const lowerTrackId = "lower-track";
+    const upperFirst = { ...clip("upper-first", 0, 0), trackId: upperTrackId };
+    const upperSecond = { ...clip("upper-second", 5, 0), trackId: upperTrackId };
+    const lowerFirst = { ...clip("lower-first", 0, 0), trackId: lowerTrackId };
+    const baseProject = createEmptyProject("Sequence selection");
+    useProjectStore.setState({
+      project: {
+        ...baseProject,
+        timeline: {
+          ...baseProject.timeline,
+          duration: 8,
+          tracks: [
+            {
+              id: upperTrackId,
+              type: "video",
+              name: "Video 1",
+              clips: [upperFirst, upperSecond],
+              transitions: [],
+              locked: false,
+              hidden: false,
+              muted: false,
+              solo: false,
+            },
+            {
+              id: lowerTrackId,
+              type: "video",
+              name: "Video 2",
+              clips: [lowerFirst],
+              transitions: [],
+              locked: false,
+              hidden: false,
+              muted: false,
+              solo: false,
+            },
+          ],
+        },
+      },
+    });
+    selectTimelineClips([
+      { id: lowerFirst.id, trackId: lowerTrackId },
+      { id: upperSecond.id, trackId: upperTrackId },
+      { id: upperFirst.id, trackId: upperTrackId },
+    ]);
+    render(<InspectorPanel />);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Sequence selected clips" }),
+    );
+
+    await waitFor(() => {
+      const tracks = useProjectStore.getState().project.timeline.tracks;
+      const sequenced = tracks[0]?.clips
+        .slice()
+        .sort((left, right) => left.startTime - right.startTime);
+      expect(
+        sequenced?.map(({ id, startTime, trackId }) => ({
+          id,
+          startTime,
+          trackId,
+        })),
+      ).toEqual([
+        { id: upperFirst.id, startTime: 0, trackId: upperTrackId },
+        { id: upperSecond.id, startTime: 2, trackId: upperTrackId },
+        { id: lowerFirst.id, startTime: 4, trackId: upperTrackId },
+      ]);
+      expect(tracks[1]?.clips).toHaveLength(0);
+    });
+  });
+
+  it("does not sequence clips across an unselected destination clip", async () => {
+    const upperTrackId = "upper-track";
+    const lowerTrackId = "lower-track";
+    const selectedUpper = { ...clip("selected-upper", 0, 0), trackId: upperTrackId };
+    const blockingClip = { ...clip("blocking", 3, 0), trackId: upperTrackId };
+    const selectedLower = { ...clip("selected-lower", 0, 0), trackId: lowerTrackId };
+    const baseProject = createEmptyProject("Sequence conflict");
+    useProjectStore.setState({
+      project: {
+        ...baseProject,
+        timeline: {
+          ...baseProject.timeline,
+          duration: 6,
+          tracks: [
+            {
+              id: upperTrackId,
+              type: "video",
+              name: "Video 1",
+              clips: [selectedUpper, blockingClip],
+              transitions: [],
+              locked: false,
+              hidden: false,
+              muted: false,
+              solo: false,
+            },
+            {
+              id: lowerTrackId,
+              type: "video",
+              name: "Video 2",
+              clips: [selectedLower],
+              transitions: [],
+              locked: false,
+              hidden: false,
+              muted: false,
+              solo: false,
+            },
+          ],
+        },
+      },
+    });
+    selectTimelineClips([
+      { id: selectedUpper.id, trackId: upperTrackId },
+      { id: selectedLower.id, trackId: lowerTrackId },
+    ]);
+    render(<InspectorPanel />);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Sequence selected clips" }),
+    );
+
+    await waitFor(() => {
+      const tracks = useProjectStore.getState().project.timeline.tracks;
+      expect(tracks[0]?.clips).toEqual([selectedUpper, blockingClip]);
+      expect(tracks[1]?.clips).toEqual([selectedLower]);
+      expect(useNotificationStore.getState().notifications).toEqual([
+        expect.objectContaining({
+          type: "warning",
+          title: "Clips not sequenced",
+          message: "The destination range on Video 1 contains an unselected clip.",
+        }),
+      ]);
+    });
+  });
+
+  it("does not sequence clips from a locked video track", async () => {
+    const lockedProject = project();
+    const lockedTrack = lockedProject.timeline.tracks[0];
+    useProjectStore.setState({
+      project: {
+        ...lockedProject,
+        timeline: {
+          ...lockedProject.timeline,
+          tracks: lockedTrack
+            ? [
+                {
+                  ...lockedTrack,
+                  locked: true,
+                  clips: [
+                    clip(CLIP_IDS[0], 0, 0),
+                    clip(CLIP_IDS[1], 5, 100),
+                  ],
+                },
+              ]
+            : [],
+        },
+      },
+    });
+    render(<InspectorPanel />);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Sequence selected clips" }),
+    );
+
+    await waitFor(() => {
+      expect(storedClips().map(({ startTime }) => startTime)).toEqual([0, 5]);
+      expect(useNotificationStore.getState().notifications).toEqual([
+        expect.objectContaining({
+          type: "warning",
+          title: "Clips not sequenced",
+          message: "Unlock the selected video tracks and try again.",
+        }),
+      ]);
     });
   });
 });
